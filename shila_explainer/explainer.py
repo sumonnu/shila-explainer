@@ -25,10 +25,13 @@ class SHILAExplainer:
         self,
         models: Dict[str, Callable[[np.ndarray], np.ndarray]],
         background_data: np.ndarray,
+        sampling_strategy: Literal["interventional", "conditional_gaussian"],
+        n_bg_samples: int,
+        tau_conf: float,
+        method: Literal["auto", "exact", "monte_carlo"],
+        exact_threshold_d: Optional[int] = None,
+        n_coalitions: Optional[int] = None,
         feature_names: Optional[List[str]] = None,
-        sampling_strategy: Literal["interventional", "conditional_gaussian"] = "interventional",
-        n_bg_samples: int = 32,
-        tau_conf: float = 0.0,
         gaussian_reg: float = 1e-6,
         random_state: Optional[int] = 42,
     ):
@@ -36,6 +39,14 @@ class SHILAExplainer:
             raise ValueError("At least 2 models (K >= 2) are required.")
         if not (0.0 <= tau_conf < 1.0):
             raise ValueError("tau_conf must be in [0, 1).")
+
+        # ইউজার-ডিফাইন্ড প্যারামিটার ভ্যালিডেশন
+        if method not in ("auto", "exact", "monte_carlo"):
+            raise ValueError("method must be 'auto', 'exact', or 'monte_carlo'.")
+        if method == "auto" and exact_threshold_d is None:
+            raise ValueError("method='auto' হলে exact_threshold_d অবশ্যই দিতে হবে।")
+        if method in ("monte_carlo", "auto") and n_coalitions is None:
+            raise ValueError("method='monte_carlo' বা 'auto' হলে n_coalitions অবশ্যই দিতে হবে।")
 
         self.model_names = list(models.keys())
         self.models = list(models.values())
@@ -52,6 +63,9 @@ class SHILAExplainer:
         self.sampling_strategy = sampling_strategy
         self.n_bg_samples = n_bg_samples
         self.tau_conf = tau_conf
+        self.method = method
+        self.exact_threshold_d = exact_threshold_d
+        self.n_coalitions = n_coalitions
         self.gaussian_reg = gaussian_reg
         self.rng = np.random.default_rng(random_state)
 
@@ -154,17 +168,12 @@ class SHILAExplainer:
     # ------------------------------------------------------------------
     # Stage 2: Dual-Channel Banzhaf-XOR Attribution
     # ------------------------------------------------------------------
-    def explain_instance(
-        self,
-        x: np.ndarray,
-        method: Literal["auto", "exact", "monte_carlo"] = "auto",
-        exact_threshold_d: int = 8,
-        n_coalitions: int = 100,
-    ) -> Dict[str, np.ndarray]:
+    def explain_instance(self, x: np.ndarray) -> Dict[str, np.ndarray]:
         x = np.asarray(x, dtype=float).ravel()
         use_exact = (
-            (self.d <= exact_threshold_d) if method == "auto"
-            else (method == "exact")
+            (self.d <= self.exact_threshold_d)
+            if self.method == "auto"
+            else (self.method == "exact")
         )
 
         psi_plus = np.zeros(self.d, dtype=float)
@@ -192,7 +201,7 @@ class SHILAExplainer:
         else:
             masks_s, masks_si = [], []
             for i in range(self.d):
-                for _ in range(n_coalitions):
+                for _ in range(self.n_coalitions):
                     ms = self.rng.random(self.d) < 0.5
                     ms[i] = False
                     msi = ms.copy()
@@ -202,7 +211,7 @@ class SHILAExplainer:
 
             all_v = self._batched_value_function(x, masks_s + masks_si)
             mid = len(masks_s)
-            deltas = (all_v[mid:] - all_v[:mid]).reshape(self.d, n_coalitions)
+            deltas = (all_v[mid:] - all_v[:mid]).reshape(self.d, self.n_coalitions)
 
             psi_plus = np.mean(np.maximum(0.0, deltas), axis=1)
             psi_minus = np.mean(np.minimum(0.0, deltas), axis=1)
@@ -221,9 +230,6 @@ class SHILAExplainer:
     def explain_dataset(
         self,
         X_test: np.ndarray,
-        method: Literal["auto", "exact", "monte_carlo"] = "auto",
-        exact_threshold_d: int = 8,
-        n_coalitions: int = 100,
         max_instances: Optional[int] = None,
         top_k_validate: int = 2,
     ) -> Dict[str, object]:
@@ -243,6 +249,7 @@ class SHILAExplainer:
             return {
                 "global_d_xor": global_d_xor,
                 "conflict_indices": conflict_idx,
+                "all_conflict_count": 0,
                 "scores": scores,
                 "xor_matrices": xor_matrices,
                 "global_psi_plus": np.zeros(self.d),
@@ -258,12 +265,7 @@ class SHILAExplainer:
         k_val = min(top_k_validate, self.d)
 
         for idx in explain_idx:
-            exp = self.explain_instance(
-                X_test[idx],
-                method=method,
-                exact_threshold_d=exact_threshold_d,
-                n_coalitions=n_coalitions,
-            )
+            exp = self.explain_instance(X_test[idx])
             local_exps[int(idx)] = exp
             psi_plus_all.append(exp["psi_plus"])
             psi_minus_all.append(exp["psi_minus"])
