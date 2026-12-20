@@ -8,10 +8,14 @@ black-box binary classifiers.
 
 import itertools
 import math
+import os
+import time
 from typing import Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
+from scipy.stats import spearmanr
 
 
 class SHILAExplainer:
@@ -40,13 +44,13 @@ class SHILAExplainer:
         if not (0.0 <= tau_conf < 1.0):
             raise ValueError("tau_conf must be in [0, 1).")
 
-        # ইউজার-ডিফাইন্ড প্যারামিটার ভ্যালিডেশন
+        # User-defined parameter validation
         if method not in ("auto", "exact", "monte_carlo"):
             raise ValueError("method must be 'auto', 'exact', or 'monte_carlo'.")
         if method == "auto" and exact_threshold_d is None:
-            raise ValueError("method='auto' হলে exact_threshold_d অবশ্যই দিতে হবে।")
+            raise ValueError("exact_threshold_d must be provided when method='auto'.")
         if method in ("monte_carlo", "auto") and n_coalitions is None:
-            raise ValueError("method='monte_carlo' বা 'auto' হলে n_coalitions অবশ্যই দিতে হবে।")
+            raise ValueError("n_coalitions must be provided when method is 'monte_carlo' or 'auto'.")
 
         self.model_names = list(models.keys())
         self.models = list(models.values())
@@ -67,6 +71,7 @@ class SHILAExplainer:
         self.exact_threshold_d = exact_threshold_d
         self.n_coalitions = n_coalitions
         self.gaussian_reg = gaussian_reg
+        self.random_state = random_state
         self.rng = np.random.default_rng(random_state)
 
         # Eq. (2): Maximum possible pairwise XOR disagreement
@@ -74,6 +79,9 @@ class SHILAExplainer:
         self.d_max = ((self.K // 2) * math.ceil(self.K / 2)) / n_pairs
 
         # Conditional Gaussian parameters (Eqs. 14-16)
+        self._init_gaussian_params()
+
+    def _init_gaussian_params(self):
         if self.sampling_strategy == "conditional_gaussian":
             self.mu = np.mean(self.bg_data, axis=0)
             self.sigma = np.cov(self.bg_data, rowvar=False)
@@ -233,6 +241,7 @@ class SHILAExplainer:
         max_instances: Optional[int] = None,
         top_k_validate: int = 2,
     ) -> Dict[str, object]:
+        t0 = time.time()
         X_test = np.asarray(X_test, dtype=float)
         scores, xor_matrices = self.compute_conflict_scores(
             X_test, return_matrices=True
@@ -250,6 +259,7 @@ class SHILAExplainer:
                 "global_d_xor": global_d_xor,
                 "conflict_indices": conflict_idx,
                 "all_conflict_count": 0,
+                "total_instances": len(X_test),
                 "scores": scores,
                 "xor_matrices": xor_matrices,
                 "global_psi_plus": np.zeros(self.d),
@@ -257,6 +267,7 @@ class SHILAExplainer:
                 "local_explanations": {},
                 "r_inst_list": [],
                 "r_med_list": [],
+                "runtime_sec": float(time.time() - t0),
                 "X_test": X_test,
             }
 
@@ -282,6 +293,7 @@ class SHILAExplainer:
             "global_d_xor": global_d_xor,
             "conflict_indices": explain_idx,
             "all_conflict_count": len(conflict_idx),
+            "total_instances": len(X_test),
             "scores": scores,
             "xor_matrices": xor_matrices,
             "global_psi_plus": np.mean(psi_plus_all, axis=0),
@@ -289,6 +301,7 @@ class SHILAExplainer:
             "local_explanations": local_exps,
             "r_inst_list": r_inst_list,
             "r_med_list": r_med_list,
+            "runtime_sec": float(time.time() - t0),
             "X_test": X_test,
         }
 
@@ -314,14 +327,203 @@ class SHILAExplainer:
         return float(r_inst), float(r_med)
 
     # ------------------------------------------------------------------
-    # Built-in Visualization Dashboard
+    # Result Matrices & Summary Tables (User-callable)
     # ------------------------------------------------------------------
+    def get_result_matrix(self, results: dict) -> pd.DataFrame:
+        """Returns the core SHILA result matrix (Summary Metrics Table)."""
+        total = results.get("total_instances", len(results["scores"]))
+        all_c = results["all_conflict_count"]
+        c_rate = (all_c / total * 100.0) if total > 0 else 0.0
+        m_inst = float(np.mean(results["r_inst_list"])) if results["r_inst_list"] else 0.0
+        m_med = float(np.mean(results["r_med_list"])) if results["r_med_list"] else 0.0
+        rt = results.get("runtime_sec", 0.0)
+
+        data = {
+            "Metric": [
+                "Global Disagreement Rate (D̄_XOR)",
+                "Total Test Instances",
+                "Conflicted Instances (|C|)",
+                "Conflict Rate (%)",
+                "Mean Instigator Faithfulness (R_inst %)",
+                "Mean Mediator Faithfulness (R_med %)",
+                "Sampling Strategy",
+                "Total Runtime (sec)",
+            ],
+            "Value": [
+                round(results["global_d_xor"], 4),
+                total,
+                all_c,
+                round(c_rate, 2),
+                round(m_inst, 2),
+                round(m_med, 2),
+                self.sampling_strategy,
+                round(rt, 3),
+            ],
+        }
+        return pd.DataFrame(data)
+
+    def get_attribution_table(self, results: dict) -> pd.DataFrame:
+        """Returns the dual-channel attribution table for each feature."""
+        psi_p = results["global_psi_plus"]
+        med_s = results["global_mediator_strength"]
+        psi_net = psi_p - med_s
+
+        roles = []
+        for p, m in zip(psi_p, med_s):
+            if np.isclose(p, m):
+                roles.append("Neutral")
+            elif p > m:
+                roles.append("Instigator")
+            else:
+                roles.append("Mediator")
+
+        df = pd.DataFrame({
+            "Feature": self.feature_names,
+            "Global_Instigator (Ψ+)": np.round(psi_p, 4),
+            "Global_Mediator (M)": np.round(med_s, 4),
+            "Net_Score (Ψ_net)": np.round(psi_net, 4),
+            "Dominant_Role": roles,
+        })
+        return df.sort_values(by="Net_Score (Ψ_net)", ascending=False).reset_index(drop=True)
+
+    def get_pairwise_conflict_df(self, results: dict) -> pd.DataFrame:
+        """Returns the average pairwise conflict matrix as a DataFrame."""
+        mat = results["xor_matrices"].mean(axis=0)
+        return pd.DataFrame(np.round(mat, 4), index=self.model_names, columns=self.model_names)
+
+    # ------------------------------------------------------------------
+    # Ablation & Comparison Methods (User-callable)
+    # ------------------------------------------------------------------
+    def compare_sampling_strategies(
+        self,
+        X_test: np.ndarray,
+        max_instances: Optional[int] = None,
+        top_k_validate: int = 2,
+    ) -> pd.DataFrame:
+        """Comparison table between Interventional and Conditional Gaussian sampling."""
+        orig_strategy = self.sampling_strategy
+        rows = []
+        for strat in ["interventional", "conditional_gaussian"]:
+            self.sampling_strategy = strat
+            self._init_gaussian_params()
+            res = self.explain_dataset(X_test, max_instances=max_instances, top_k_validate=top_k_validate)
+            rows.append({
+                "Sampling Strategy": strat,
+                "R_inst (%)": round(float(np.mean(res["r_inst_list"])), 2) if res["r_inst_list"] else 0.0,
+                "R_med (%)": round(float(np.mean(res["r_med_list"])), 2) if res["r_med_list"] else 0.0,
+                "Runtime (sec)": round(res["runtime_sec"], 3),
+            })
+        self.sampling_strategy = orig_strategy
+        self._init_gaussian_params()
+        return pd.DataFrame(rows)
+
+    def compare_exact_vs_mc(
+        self,
+        x: np.ndarray,
+        coalition_list: Sequence[int] = (50, 100, 200, 500),
+    ) -> pd.DataFrame:
+        """Compares accuracy and runtime of Exact vs. Monte Carlo on a single instance."""
+        orig_method, orig_b = self.method, self.n_coalitions
+
+        self.method = "exact"
+        t0 = time.time()
+        exact_exp = self.explain_instance(x)
+        exact_time = time.time() - t0
+        exact_net = exact_exp["psi_net"]
+
+        rows = [{
+            "Method": "Exact",
+            "Coalitions (B)": 2 ** (self.d - 1),
+            "MAE vs Exact": 0.0,
+            "Spearman Corr": 1.0,
+            "Runtime (sec)": round(exact_time, 4),
+        }]
+
+        self.method = "monte_carlo"
+        for b in coalition_list:
+            self.n_coalitions = b
+            t0 = time.time()
+            mc_exp = self.explain_instance(x)
+            mc_time = time.time() - t0
+            mc_net = mc_exp["psi_net"]
+            mae = float(np.mean(np.abs(exact_net - mc_net)))
+            corr = float(spearmanr(exact_net, mc_net).correlation) if np.std(mc_net) > 0 else 0.0
+            rows.append({
+                "Method": "Monte Carlo",
+                "Coalitions (B)": b,
+                "MAE vs Exact": round(mae, 4),
+                "Spearman Corr": round(corr, 4),
+                "Runtime (sec)": round(mc_time, 4),
+            })
+
+        self.method, self.n_coalitions = orig_method, orig_b
+        return pd.DataFrame(rows)
+
+    def sensitivity_analysis_tau(
+        self,
+        X_test: np.ndarray,
+        tau_values: Sequence[float] = (0.0, 0.2, 0.4, 0.6),
+        max_instances: Optional[int] = None,
+        top_k_validate: int = 2,
+    ) -> pd.DataFrame:
+        """Analyzes conflict rate and faithfulness across different tau_conf values."""
+        orig_tau = self.tau_conf
+        rows = []
+        for tau in tau_values:
+            self.tau_conf = tau
+            res = self.explain_dataset(X_test, max_instances=max_instances, top_k_validate=top_k_validate)
+            c_rate = (res["all_conflict_count"] / len(X_test)) * 100.0
+            rows.append({
+                "tau_conf": tau,
+                "Conflicts (|C|)": res["all_conflict_count"],
+                "Conflict Rate (%)": round(c_rate, 2),
+                "R_inst (%)": round(float(np.mean(res["r_inst_list"])), 2) if res["r_inst_list"] else 0.0,
+                "R_med (%)": round(float(np.mean(res["r_med_list"])), 2) if res["r_med_list"] else 0.0,
+            })
+        self.tau_conf = orig_tau
+        return pd.DataFrame(rows)
+
+    # ------------------------------------------------------------------
+    # Built-in Visualization (Individual Save & Full Font Control)
+    # ------------------------------------------------------------------
+    def _apply_font_settings(
+        self,
+        font_family: str,
+        title_fontsize: int,
+        label_fontsize: int,
+        tick_fontsize: int,
+        legend_fontsize: int,
+    ):
+        plt.rcParams.update({
+            "font.family": font_family,
+            "axes.titlesize": title_fontsize,
+            "axes.labelsize": label_fontsize,
+            "xtick.labelsize": tick_fontsize,
+            "ytick.labelsize": tick_fontsize,
+            "legend.fontsize": legend_fontsize,
+        })
+
     def plot_dashboard(
         self,
         results: dict,
         instance_idx: Optional[int] = None,
         save_path: Optional[str] = None,
+        save_dir: Optional[str] = None,
+        save_individual: bool = False,
+        file_format: str = "png",
+        dpi: int = 300,
+        font_family: str = "sans-serif",
+        title_fontsize: int = 12,
+        label_fontsize: int = 10,
+        tick_fontsize: int = 9,
+        legend_fontsize: int = 9,
+        text_fontsize: int = 8.5,
+        show_plot: bool = True,
     ):
+        """
+        Plots the combined dashboard or saves each figure individually.
+        All font families and sizes are user-controlled.
+        """
         c_idx = results["conflict_indices"]
         if len(c_idx) == 0:
             print("No conflicted instances found; no plot created.")
@@ -330,140 +532,167 @@ class SHILAExplainer:
         if instance_idx is None or instance_idx not in results["local_explanations"]:
             instance_idx = int(c_idx[0])
 
-        fig, axes = plt.subplots(2, 3, figsize=(18, 10))
-        K = self.K
+        # Apply font settings
+        self._apply_font_settings(
+            font_family=font_family,
+            title_fontsize=title_fontsize,
+            label_fontsize=label_fontsize,
+            tick_fontsize=tick_fontsize,
+            legend_fontsize=legend_fontsize,
+        )
 
-        # 1. Pairwise Conflict Matrix (Global Average)
-        ax = axes[0, 0]
-        mat = results["xor_matrices"].mean(axis=0)
-        im = ax.imshow(mat, cmap="Reds", vmin=0, vmax=1)
-        ax.set_xticks(range(K))
-        ax.set_yticks(range(K))
-        ax.set_xticklabels(self.model_names, rotation=20, ha="right")
-        ax.set_yticklabels(self.model_names)
-        for i in range(K):
-            for j in range(K):
-                ax.text(
-                    j, i, f"{mat[i, j]:.2f}",
-                    ha="center", va="center",
-                    color="white" if mat[i, j] > 0.55 else "black",
-                    fontweight="bold",
+        if save_dir and save_individual:
+            os.makedirs(save_dir, exist_ok=True)
+
+        def _draw_panel(ax, panel_name: str):
+            K = self.K
+            y = np.arange(self.d)
+
+            if panel_name == "conflict_matrix":
+                mat = results["xor_matrices"].mean(axis=0)
+                im = ax.imshow(mat, cmap="Reds", vmin=0, vmax=1)
+                ax.set_xticks(range(K))
+                ax.set_yticks(range(K))
+                ax.set_xticklabels(self.model_names, rotation=20, ha="right")
+                ax.set_yticklabels(self.model_names)
+                for i in range(K):
+                    for j in range(K):
+                        ax.text(
+                            j, i, f"{mat[i, j]:.2f}",
+                            ha="center", va="center",
+                            color="white" if mat[i, j] > 0.55 else "black",
+                            fontsize=text_fontsize, fontweight="bold",
+                        )
+                plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="XOR Disagreement")
+                ax.set_title("Average Pairwise Conflict Matrix", fontweight="bold")
+
+            elif panel_name == "global_dual_channel":
+                psi_p = results["global_psi_plus"]
+                med_s = results["global_mediator_strength"]
+                order = np.argsort(psi_p + med_s)
+                ax.barh(y, psi_p[order], color="#d62728", alpha=0.88, label="Instigator (Ψ+)")
+                ax.barh(y, -med_s[order], color="#1f77b4", alpha=0.88, label="Mediator (-M)")
+                ax.axvline(0, color="black", linewidth=1)
+                ax.set_yticks(y)
+                ax.set_yticklabels([self.feature_names[i] for i in order])
+                ax.set_xlabel("Attribution Strength")
+                ax.set_title("Global Dual-Channel Attribution", fontweight="bold")
+                ax.legend(loc="lower right")
+                ax.grid(axis="x", linestyle="--", alpha=0.4)
+
+            elif panel_name == "beeswarm":
+                X_test = results["X_test"]
+                net_matrix = np.array(
+                    [results["local_explanations"][int(i)]["psi_net"] for i in c_idx]
                 )
-        plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04,
-                     label="XOR Disagreement")
-        ax.set_title("Average Pairwise Conflict Matrix",
-                     fontsize=11, fontweight="bold")
+                order_b = np.argsort(np.mean(np.abs(net_matrix), axis=0))
+                rng = np.random.default_rng(0)
+                sc = None
+                for rank, f_idx in enumerate(order_b):
+                    vals = net_matrix[:, f_idx]
+                    f_vals = X_test[c_idx, f_idx]
+                    f_norm = (f_vals - f_vals.min()) / (np.ptp(f_vals) + 1e-8)
+                    y_jit = rank + rng.uniform(-0.22, 0.22, size=len(vals))
+                    sc = ax.scatter(
+                        vals, y_jit, c=f_norm, cmap="coolwarm",
+                        s=36, alpha=0.85, edgecolors="k", linewidths=0.3,
+                    )
+                ax.axvline(0, color="black", linestyle="--", linewidth=1)
+                ax.set_yticks(range(self.d))
+                ax.set_yticklabels([self.feature_names[i] for i in order_b])
+                ax.set_xlabel("ψ_net (Right ↑ conflict, Left ↓ conflict)")
+                ax.set_title("SHILA Summary (Beeswarm-style)", fontweight="bold")
+                plt.colorbar(sc, ax=ax, fraction=0.046, pad=0.04, label="Feature Value")
 
-        # 2. Global Dual-Channel Diverging Bar
-        ax = axes[0, 1]
-        psi_p = results["global_psi_plus"]
-        med_s = results["global_mediator_strength"]
-        order = np.argsort(psi_p + med_s)
-        y = np.arange(self.d)
-        ax.barh(y, psi_p[order], color="#d62728", alpha=0.88,
-                label="Instigator (Ψ+)")
-        ax.barh(y, -med_s[order], color="#1f77b4", alpha=0.88,
-                label="Mediator (-M)")
-        ax.axvline(0, color="black", linewidth=1)
-        ax.set_yticks(y)
-        ax.set_yticklabels([self.feature_names[i] for i in order])
-        ax.set_xlabel("Attribution Strength")
-        ax.set_title("Global Dual-Channel Attribution",
-                     fontsize=11, fontweight="bold")
-        ax.legend(loc="lower right", fontsize=8.5)
-        ax.grid(axis="x", linestyle="--", alpha=0.4)
+            elif panel_name == "disagreement_dist":
+                ax.hist(
+                    results["scores"], bins=np.linspace(0, 1, 11),
+                    color="#6c757d", edgecolor="black", alpha=0.8
+                )
+                ax.axvline(
+                    self.tau_conf, color="#d62728", linestyle="--", linewidth=2,
+                    label=f"τ_conf = {self.tau_conf}"
+                )
+                ax.set_xlabel("Normalized Disagreement (D̃_XOR)")
+                ax.set_ylabel("Count")
+                ax.set_title("Ensemble Disagreement Distribution", fontweight="bold")
+                ax.legend()
+                ax.grid(axis="y", linestyle="--", alpha=0.4)
 
-        # 3. Beeswarm Summary Plot
-        ax = axes[0, 2]
-        X_test = results["X_test"]
-        net_matrix = np.array(
-            [results["local_explanations"][int(i)]["psi_net"] for i in c_idx]
-        )
-        order_b = np.argsort(np.mean(np.abs(net_matrix), axis=0))
-        rng = np.random.default_rng(0)
-        sc = None
-        for rank, f_idx in enumerate(order_b):
-            vals = net_matrix[:, f_idx]
-            f_vals = X_test[c_idx, f_idx]
-            f_norm = (f_vals - f_vals.min()) / (np.ptp(f_vals) + 1e-8)
-            y_jit = rank + rng.uniform(-0.22, 0.22, size=len(vals))
-            sc = ax.scatter(
-                vals, y_jit, c=f_norm, cmap="coolwarm",
-                s=36, alpha=0.85, edgecolors="k", linewidths=0.3,
-            )
-        ax.axvline(0, color="black", linestyle="--", linewidth=1)
-        ax.set_yticks(range(self.d))
-        ax.set_yticklabels([self.feature_names[i] for i in order_b])
-        ax.set_xlabel("ψ_net (Right ↑ conflict, Left ↓ conflict)")
-        ax.set_title("SHILA Summary (Beeswarm-style)",
-                     fontsize=11, fontweight="bold")
-        plt.colorbar(sc, ax=ax, fraction=0.046, pad=0.04,
-                     label="Feature Value")
+            elif panel_name == "local_drivers":
+                psi_net = results["local_explanations"][instance_idx]["psi_net"]
+                order_l = np.argsort(np.abs(psi_net))
+                colors_l = ["#d62728" if v >= 0 else "#1f77b4" for v in psi_net[order_l]]
+                bars = ax.barh(y, psi_net[order_l], color=colors_l, alpha=0.9)
+                for bar, val in zip(bars, psi_net[order_l]):
+                    ax.text(
+                        val + (0.002 if val >= 0 else -0.002),
+                        bar.get_y() + bar.get_height() / 2,
+                        f"{val:+.3f}", va="center",
+                        ha="left" if val >= 0 else "right",
+                        fontsize=text_fontsize, fontweight="bold",
+                    )
+                ax.axvline(0, color="black", linewidth=1)
+                ax.set_yticks(y)
+                ax.set_yticklabels([self.feature_names[i] for i in order_l])
+                ax.set_xlabel("ψ_net = ψ+ - M")
+                ax.set_title(f"Local Drivers (Instance {instance_idx})", fontweight="bold")
+                ax.grid(axis="x", linestyle="--", alpha=0.4)
 
-        # 4. Disagreement Distribution
-        ax = axes[1, 0]
-        ax.hist(results["scores"], bins=np.linspace(0, 1, 11),
-                color="#6c757d", edgecolor="black", alpha=0.8)
-        ax.axvline(self.tau_conf, color="#d62728",
-                   linestyle="--", linewidth=2,
-                   label=f"τ_conf = {self.tau_conf}")
-        ax.set_xlabel("Normalized Disagreement (D̃_XOR)")
-        ax.set_ylabel("Count")
-        ax.set_title("Ensemble Disagreement Distribution",
-                     fontsize=11, fontweight="bold")
-        ax.legend()
-        ax.grid(axis="y", linestyle="--", alpha=0.4)
+            elif panel_name == "perturbation_validation":
+                m_inst = float(np.mean(results["r_inst_list"])) if results["r_inst_list"] else 0.0
+                m_med = float(np.mean(results["r_med_list"])) if results["r_med_list"] else 0.0
+                vals_v = [m_inst, m_med]
+                cols_v = [
+                    "#2ca02c" if m_inst > 0 else "#d62728",
+                    "#1f77b4" if m_med > 0 else "#ff7f0e",
+                ]
+                bars_v = ax.bar(
+                    ["R_inst\n(Remove Instigators)", "R_med\n(Remove Mediators)"],
+                    vals_v, color=cols_v, width=0.5, edgecolor="black",
+                )
+                ax.axhline(0, color="black", linewidth=1)
+                for bar, val in zip(bars_v, vals_v):
+                    ax.text(
+                        bar.get_x() + bar.get_width() / 2,
+                        val + (1.5 if val >= 0 else -1.5),
+                        f"{val:.1f}%", ha="center",
+                        va="bottom" if val >= 0 else "top",
+                        fontsize=text_fontsize, fontweight="bold",
+                    )
+                ax.set_ylabel("Relative Disagreement Change (%)")
+                ax.set_title("Average Perturbation Faithfulness", fontweight="bold")
+                ax.grid(axis="y", linestyle="--", alpha=0.4)
 
-        # 5. Local Net Conflict Drivers (Waterfall-style)
-        ax = axes[1, 1]
-        psi_net = results["local_explanations"][instance_idx]["psi_net"]
-        order_l = np.argsort(np.abs(psi_net))
-        colors_l = ["#d62728" if v >= 0 else "#1f77b4" for v in psi_net[order_l]]
-        bars = ax.barh(y, psi_net[order_l], color=colors_l, alpha=0.9)
-        for bar, val in zip(bars, psi_net[order_l]):
-            ax.text(
-                val + (0.002 if val >= 0 else -0.002),
-                bar.get_y() + bar.get_height() / 2,
-                f"{val:+.3f}", va="center",
-                ha="left" if val >= 0 else "right",
-                fontsize=8.5, fontweight="bold",
-            )
-        ax.axvline(0, color="black", linewidth=1)
-        ax.set_yticks(y)
-        ax.set_yticklabels([self.feature_names[i] for i in order_l])
-        ax.set_xlabel("ψ_net = ψ+ - M")
-        ax.set_title(f"Local Drivers (Instance {instance_idx})",
-                     fontsize=11, fontweight="bold")
-        ax.grid(axis="x", linestyle="--", alpha=0.4)
-
-        # 6. Perturbation Validation
-        ax = axes[1, 2]
-        m_inst = float(np.mean(results["r_inst_list"]))
-        m_med = float(np.mean(results["r_med_list"]))
-        vals_v = [m_inst, m_med]
-        cols_v = [
-            "#2ca02c" if m_inst > 0 else "#d62728",
-            "#1f77b4" if m_med > 0 else "#ff7f0e",
+        panels = [
+            "conflict_matrix",
+            "global_dual_channel",
+            "beeswarm",
+            "disagreement_dist",
+            "local_drivers",
+            "perturbation_validation",
         ]
-        bars_v = ax.bar(
-            ["R_inst\n(Remove Instigators)", "R_med\n(Remove Mediators)"],
-            vals_v, color=cols_v, width=0.5, edgecolor="black",
-        )
-        ax.axhline(0, color="black", linewidth=1)
-        for bar, val in zip(bars_v, vals_v):
-            ax.text(
-                bar.get_x() + bar.get_width() / 2,
-                val + (1.5 if val >= 0 else -1.5),
-                f"{val:.1f}%", ha="center",
-                va="bottom" if val >= 0 else "top",
-                fontweight="bold",
-            )
-        ax.set_ylabel("Relative Disagreement Change (%)")
-        ax.set_title("Average Perturbation Faithfulness",
-                     fontsize=11, fontweight="bold")
-        ax.grid(axis="y", linestyle="--", alpha=0.4)
+
+        # 1. Save each figure individually if requested
+        if save_individual and save_dir:
+            for p_name in panels:
+                fig_ind, ax_ind = plt.subplots(figsize=(6.5, 4.8))
+                _draw_panel(ax_ind, p_name)
+                plt.tight_layout()
+                out_file = os.path.join(save_dir, f"{p_name}.{file_format}")
+                fig_ind.savefig(out_file, dpi=dpi, bbox_inches="tight")
+                plt.close(fig_ind)
+            print(f"All 6 individual figures saved to '{save_dir}/'")
+
+        # 2. Combined dashboard
+        fig, axes = plt.subplots(2, 3, figsize=(18, 10))
+        for ax, p_name in zip(axes.ravel(), panels):
+            _draw_panel(ax, p_name)
 
         plt.tight_layout()
         if save_path:
-            plt.savefig(save_path, dpi=150)
-        plt.show()
+            fig.savefig(save_path, dpi=dpi, bbox_inches="tight")
+        if show_plot:
+            plt.show()
+        else:
+            plt.close(fig)
