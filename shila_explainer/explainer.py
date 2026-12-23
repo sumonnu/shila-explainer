@@ -1,9 +1,9 @@
 """
-SHILA Explainer
-===============
+SHILA Explainer (Unified: Tabular & Image)
+==========================================
 SHILA (Stage 1: Probability-Free Conflict Detection, Stage 2: Dual-Channel
 Banzhaf Attribution) — user-controlled, model-agnostic explainer for ANY number
-of black-box binary or multiclass classifiers.
+of black-box binary or multiclass classifiers on both Tabular and Image data.
 """
 
 import itertools
@@ -21,23 +21,27 @@ from scipy.stats import spearmanr
 class SHILAExplainer:
     """
     SHILA (Stage 1: Probability-Free Conflict Detection, Stage 2: Dual-Channel
-    Banzhaf Attribution). User-controlled, model-agnostic explainer for ANY
-    number of black-box binary or multiclass classifiers.
+    Banzhaf Attribution). Supports both:
+      - Tabular data: X of shape (n_samples, d)
+      - Image data:   X of shape (n_samples, H, W) or (n_samples, H, W, C_img)
     """
 
     def __init__(
         self,
         models: Dict[str, Callable[[np.ndarray], np.ndarray]],
-        background_data: np.ndarray,
-        sampling_strategy: Literal["interventional", "conditional_gaussian"],
-        n_bg_samples: int,
-        tau_conf: float,
-        method: Literal["auto", "exact", "monte_carlo"],
-        n_classes: int = 2,
+        background_data: Optional[np.ndarray] = None,
+        modality: Literal["tabular", "image"] = "tabular",
+        sampling_strategy: Literal["interventional", "conditional_gaussian"] = "interventional",
+        n_bg_samples: int = 10,
+        tau_conf: float = 0.0,
         tau_global: Optional[float] = None,
-        exact_threshold_d: Optional[int] = None,
-        n_coalitions: Optional[int] = None,
+        method: Literal["auto", "exact", "monte_carlo"] = "auto",
+        n_classes: int = 2,
+        exact_threshold_d: Optional[int] = 6,
+        n_coalitions: Optional[int] = 200,
         feature_names: Optional[List[str]] = None,
+        patch_grid: Tuple[int, int] = (4, 4),
+        image_masking: Literal["mean", "zero", "background"] = "mean",
         gaussian_reg: float = 1e-6,
         random_state: Optional[int] = 42,
     ):
@@ -49,8 +53,8 @@ class SHILAExplainer:
             raise ValueError("tau_conf must be in [0, 1).")
         if tau_global is not None and not (0.0 <= tau_global < 1.0):
             raise ValueError("tau_global must be in [0, 1) when provided.")
-
-        # User-defined parameter validation
+        if modality not in ("tabular", "image"):
+            raise ValueError("modality must be 'tabular' or 'image'.")
         if method not in ("auto", "exact", "monte_carlo"):
             raise ValueError("method must be 'auto', 'exact', or 'monte_carlo'.")
         if method == "auto" and exact_threshold_d is None:
@@ -64,14 +68,7 @@ class SHILAExplainer:
         self.models = list(models.values())
         self.K = len(self.models)
         self.C = int(n_classes)
-
-        self.bg_data = np.asarray(background_data, dtype=float)
-        self.d = self.bg_data.shape[1]
-        self.feature_names = (
-            feature_names
-            if feature_names is not None
-            else [f"Feature {i}" for i in range(self.d)]
-        )
+        self.modality = modality
 
         self.sampling_strategy = sampling_strategy
         self.n_bg_samples = n_bg_samples
@@ -80,6 +77,8 @@ class SHILAExplainer:
         self.method = method
         self.exact_threshold_d = exact_threshold_d
         self.n_coalitions = n_coalitions
+        self.patch_grid = patch_grid
+        self.image_masking = image_masking
         self.gaussian_reg = gaussian_reg
         self.random_state = random_state
         self.rng = np.random.default_rng(random_state)
@@ -89,11 +88,43 @@ class SHILAExplainer:
         r = self.K - q * self.C
         self.d_max = 1.0 - (q * (self.C * (q - 1) + 2 * r)) / (self.K * (self.K - 1))
 
-        # Conditional Gaussian parameters
-        self._init_gaussian_params()
+        # Modality-specific initialization
+        if self.modality == "tabular":
+            if background_data is None:
+                raise ValueError("background_data is required for tabular modality.")
+            self.bg_data = np.asarray(background_data, dtype=float)
+            self.d = self.bg_data.shape[1]
+            self.feature_names = (
+                feature_names
+                if feature_names is not None
+                else [f"Feature {i}" for i in range(self.d)]
+            )
+            self._init_gaussian_params()
+        else:
+            # Image modality: each grid cell is treated as one player/feature
+            self.grid_rows, self.grid_cols = patch_grid
+            self.d = self.grid_rows * self.grid_cols
+            self.bg_data = (
+                np.asarray(background_data, dtype=float)
+                if background_data is not None
+                else None
+            )
+            if self.image_masking == "background" and self.bg_data is None:
+                raise ValueError(
+                    "background_data must be provided when image_masking='background'."
+                )
+            self.feature_names = (
+                feature_names
+                if feature_names is not None
+                else [
+                    f"Patch ({r},{c})"
+                    for r in range(self.grid_rows)
+                    for c in range(self.grid_cols)
+                ]
+            )
 
     def _init_gaussian_params(self):
-        if self.sampling_strategy == "conditional_gaussian":
+        if self.modality == "tabular" and self.sampling_strategy == "conditional_gaussian":
             self.mu = np.mean(self.bg_data, axis=0)
             self.sigma = np.cov(self.bg_data, rowvar=False)
             if self.d == 1:
@@ -104,9 +135,20 @@ class SHILAExplainer:
     # Stage 1: Conflict Detection (Binary & Multiclass)
     # ------------------------------------------------------------------
     def _predict_hard_labels(self, X: np.ndarray) -> np.ndarray:
-        X = np.atleast_2d(X)
+        if self.modality == "tabular":
+            X_batch = np.atleast_2d(X)
+        else:
+            X_arr = np.asarray(X)
+            # Ensure batch dimension exists: (N, H, W) or (N, H, W, C)
+            if X_arr.ndim == 2:
+                X_batch = X_arr[None, ...]
+            elif X_arr.ndim == 3 and X_arr.shape[-1] in (1, 3, 4):
+                X_batch = X_arr[None, ...]
+            else:
+                X_batch = X_arr
+
         return np.column_stack(
-            [np.asarray(m(X)).astype(int).ravel() for m in self.models]
+            [np.asarray(m(X_batch)).astype(int).ravel() for m in self.models]
         )
 
     def compute_conflict_scores(
@@ -115,12 +157,12 @@ class SHILAExplainer:
         preds = self._predict_hard_labels(X)
         n_pairs = math.comb(self.K, 2)
 
-        # Indicator I[y_i != y_j] (identical to XOR when C = 2) (Eqs. 1 & 4)
+        # Indicator I[y_i != y_j] (identical to XOR when C = 2)
         conflict_matrices = (preds[:, :, None] != preds[:, None, :]).astype(int)
 
         iu = np.triu_indices(self.K, k=1)
         d_raw = conflict_matrices[:, iu[0], iu[1]].sum(axis=1) / n_pairs
-        d_tilde = np.clip(d_raw / self.d_max, 0.0, 1.0)  # Eq. 3
+        d_tilde = np.clip(d_raw / self.d_max, 0.0, 1.0)
 
         if return_matrices:
             return d_tilde, conflict_matrices
@@ -128,15 +170,64 @@ class SHILAExplainer:
 
     def detect_conflicts(self, X: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         scores, _ = self.compute_conflict_scores(X)
-        conflict_indices = np.where(scores > self.tau_conf)[0]  # Eq. 5
+        conflict_indices = np.where(scores > self.tau_conf)[0]
         return conflict_indices, scores
 
     # ------------------------------------------------------------------
-    # Background Sampling (Section 3.3)
+    # Image Patch Masking Helper
+    # ------------------------------------------------------------------
+    def _get_patch_slices(self, H: int, W: int) -> List[Tuple[slice, slice]]:
+        """Computes (row_slice, col_slice) for each patch in the grid."""
+        r_edges = np.linspace(0, H, self.grid_rows + 1, dtype=int)
+        c_edges = np.linspace(0, W, self.grid_cols + 1, dtype=int)
+        slices = []
+        for r in range(self.grid_rows):
+            for c in range(self.grid_cols):
+                slices.append((slice(r_edges[r], r_edges[r + 1]), slice(c_edges[c], c_edges[c + 1])))
+        return slices
+
+    def _sample_image_hybrids(
+        self, x: np.ndarray, coalition_mask: np.ndarray, n_samples: int
+    ) -> np.ndarray:
+        """Generates masked image hybrids for a given patch coalition mask."""
+        H, W = x.shape[:2]
+        slices = self._get_patch_slices(H, W)
+        unobs_idx = np.where(~coalition_mask)[0]
+
+        if len(unobs_idx) == 0:
+            return np.repeat(x[None, ...], n_samples, axis=0)
+
+        if self.image_masking in ("mean", "zero"):
+            hybrid = x.copy().astype(float)
+            fill_val = 0.0 if self.image_masking == "zero" else np.mean(x, axis=(0, 1))
+            for idx in unobs_idx:
+                rs, cs = slices[idx]
+                hybrid[rs, cs] = fill_val
+            # Deterministic masking only needs 1 copy
+            return hybrid[None, ...]
+
+        elif self.image_masking == "background":
+            hybrids = np.repeat(x[None, ...], n_samples, axis=0).astype(float)
+            bg_indices = self.rng.integers(0, len(self.bg_data), size=n_samples)
+            for b_i, bg_idx in enumerate(bg_indices):
+                bg_img = self.bg_data[bg_idx]
+                for idx in unobs_idx:
+                    rs, cs = slices[idx]
+                    hybrids[b_i, rs, cs] = bg_img[rs, cs]
+            return hybrids
+
+        else:
+            raise ValueError(f"Unknown image_masking strategy: {self.image_masking}")
+
+    # ------------------------------------------------------------------
+    # Background Sampling (Tabular & Image Dispatcher)
     # ------------------------------------------------------------------
     def _sample_hybrids(
         self, x: np.ndarray, coalition_mask: np.ndarray, n_samples: int
     ) -> np.ndarray:
+        if self.modality == "image":
+            return self._sample_image_hybrids(x, coalition_mask, n_samples)
+
         obs_idx = np.where(coalition_mask)[0]
         unobs_idx = np.where(~coalition_mask)[0]
 
@@ -181,16 +272,25 @@ class SHILAExplainer:
     ) -> np.ndarray:
         if len(masks) == 0:
             return np.array([])
-        chunks = [self._sample_hybrids(x, m, self.n_bg_samples) for m in masks]
-        all_hybrids = np.vstack(chunks)
+
+        effective_n = (
+            1
+            if (self.modality == "image" and self.image_masking in ("mean", "zero"))
+            else self.n_bg_samples
+        )
+        chunks = [self._sample_hybrids(x, m, effective_n) for m in masks]
+        all_hybrids = np.concatenate(chunks, axis=0)
         scores, _ = self.compute_conflict_scores(all_hybrids)
-        return scores.reshape(len(masks), self.n_bg_samples).mean(axis=1)
+        return scores.reshape(len(masks), effective_n).mean(axis=1)
 
     # ------------------------------------------------------------------
-    # Stage 2: Dual-Channel Banzhaf Attribution (Sections 3.2 & 3.4)
+    # Stage 2: Dual-Channel Banzhaf Attribution
     # ------------------------------------------------------------------
-    def explain_instance(self, x: np.ndarray) -> Dict[str, np.ndarray]:
-        x = np.asarray(x, dtype=float).ravel()
+    def explain_instance(self, x: np.ndarray) -> Dict[str, object]:
+        x = np.asarray(x, dtype=float)
+        if self.modality == "tabular":
+            x = x.ravel()
+
         use_exact = (
             (self.d <= self.exact_threshold_d)
             if self.method == "auto"
@@ -237,16 +337,21 @@ class SHILAExplainer:
             psi_plus = np.mean(np.maximum(0.0, deltas), axis=1)
             psi_minus = np.mean(np.minimum(0.0, deltas), axis=1)
 
-        return {
+        out = {
             "psi_plus": psi_plus,
             "psi_minus": psi_minus,
             "mediator_strength": -psi_minus,
             "psi_net": psi_plus + psi_minus,
             "method_used": "exact" if use_exact else "monte_carlo",
         }
+        if self.modality == "image":
+            out["heatmap_instigator"] = psi_plus.reshape(self.grid_rows, self.grid_cols)
+            out["heatmap_mediator"] = (-psi_minus).reshape(self.grid_rows, self.grid_cols)
+            out["heatmap_net"] = (psi_plus + psi_minus).reshape(self.grid_rows, self.grid_cols)
+        return out
 
     # ------------------------------------------------------------------
-    # Global Aggregation & Perturbation Validation (Section 3.6)
+    # Global Aggregation & Perturbation Validation
     # ------------------------------------------------------------------
     def explain_dataset(
         self,
@@ -259,8 +364,8 @@ class SHILAExplainer:
         scores, conflict_matrices = self.compute_conflict_scores(
             X_test, return_matrices=True
         )
-        conflict_idx = np.where(scores > self.tau_conf)[0]  # Eq. 5
-        global_d = float(np.mean(scores))  # Eq. 6 & Eq. 25
+        conflict_idx = np.where(scores > self.tau_conf)[0]
+        global_d = float(np.mean(scores))
         elevated_global_conflict = (
             bool(global_d > self.tau_global) if self.tau_global is not None else None
         )
@@ -273,7 +378,7 @@ class SHILAExplainer:
         if len(explain_idx) == 0:
             return {
                 "global_d": global_d,
-                "global_d_xor": global_d,  # backward compatibility
+                "global_d_xor": global_d,
                 "elevated_global_conflict": elevated_global_conflict,
                 "conflict_indices": conflict_idx,
                 "all_conflict_count": 0,
@@ -301,15 +406,13 @@ class SHILAExplainer:
 
             top_inst = np.argsort(exp["psi_plus"])[-k_val:]
             top_med = np.argsort(exp["mediator_strength"])[-k_val:]
-            r_i, r_m = self.perturbation_validation(
-                X_test[idx], top_inst, top_med
-            )
+            r_i, r_m = self.perturbation_validation(X_test[idx], top_inst, top_med)
             r_inst_list.append(r_i)
             r_med_list.append(r_m)
 
         return {
             "global_d": global_d,
-            "global_d_xor": global_d,  # backward compatibility
+            "global_d_xor": global_d,
             "elevated_global_conflict": elevated_global_conflict,
             "conflict_indices": explain_idx,
             "all_conflict_count": len(conflict_idx),
@@ -331,8 +434,14 @@ class SHILAExplainer:
         top_k_instigators: Sequence[int],
         top_k_mediators: Sequence[int],
     ) -> Tuple[float, float]:
-        x = np.asarray(x, dtype=float).ravel()
-        d_orig = float(self.compute_conflict_scores(x.reshape(1, -1))[0][0])
+        x = np.asarray(x, dtype=float)
+        if self.modality == "tabular":
+            x = x.ravel()
+            x_single = x.reshape(1, -1)
+        else:
+            x_single = x[None, ...]
+
+        d_orig = float(self.compute_conflict_scores(x_single)[0][0])
         if d_orig <= 0.0:
             return 0.0, 0.0
 
@@ -342,15 +451,14 @@ class SHILAExplainer:
         mask_med[list(top_k_mediators)] = False
 
         e_inst, e_med = self._batched_value_function(x, [mask_inst, mask_med])
-        r_inst = ((d_orig - e_inst) / d_orig) * 100.0  # Eq. 28
-        r_med = ((e_med - d_orig) / d_orig) * 100.0  # Eq. 29
+        r_inst = ((d_orig - e_inst) / d_orig) * 100.0
+        r_med = ((e_med - d_orig) / d_orig) * 100.0
         return float(r_inst), float(r_med)
 
     # ------------------------------------------------------------------
-    # Result Matrices & Summary Tables (User-callable)
+    # Result Matrices & Summary Tables
     # ------------------------------------------------------------------
     def get_result_matrix(self, results: dict) -> pd.DataFrame:
-        """Returns the core SHILA result matrix (Summary Metrics Table)."""
         total = results.get("total_instances", len(results["scores"]))
         all_c = results["all_conflict_count"]
         c_rate = (all_c / total * 100.0) if total > 0 else 0.0
@@ -361,6 +469,7 @@ class SHILAExplainer:
         elevated = results.get("elevated_global_conflict")
 
         metrics = [
+            "Modality",
             "Number of Classes (C)",
             "Max Pairwise Disagreement D_max(K, C)",
             "Global Disagreement Rate (D̄)",
@@ -369,10 +478,11 @@ class SHILAExplainer:
             "Conflict Rate (%)",
             "Mean Instigator Faithfulness (R_inst %)",
             "Mean Mediator Faithfulness (R_med %)",
-            "Sampling Strategy",
+            "Sampling / Masking Strategy",
             "Total Runtime (sec)",
         ]
         values = [
+            self.modality,
             self.C,
             round(self.d_max, 4),
             round(global_d, 4),
@@ -381,18 +491,17 @@ class SHILAExplainer:
             round(c_rate, 2),
             round(m_inst, 2),
             round(m_med, 2),
-            self.sampling_strategy,
+            self.sampling_strategy if self.modality == "tabular" else self.image_masking,
             round(rt, 3),
         ]
 
         if elevated is not None:
-            metrics.insert(3, f"Elevated Global Conflict (D̄ > {self.tau_global})")
-            values.insert(3, elevated)
+            metrics.insert(4, f"Elevated Global Conflict (D̄ > {self.tau_global})")
+            values.insert(4, elevated)
 
         return pd.DataFrame({"Metric": metrics, "Value": values})
 
     def get_attribution_table(self, results: dict) -> pd.DataFrame:
-        """Returns the dual-channel attribution table for each feature."""
         psi_p = results["global_psi_plus"]
         med_s = results["global_mediator_strength"]
         psi_net = psi_p - med_s
@@ -416,12 +525,11 @@ class SHILAExplainer:
         return df.sort_values(by="Net_Score (Ψ_net)", ascending=False).reset_index(drop=True)
 
     def get_pairwise_conflict_df(self, results: dict) -> pd.DataFrame:
-        """Returns the average pairwise conflict matrix as a DataFrame."""
         mat = results["xor_matrices"].mean(axis=0)
         return pd.DataFrame(np.round(mat, 4), index=self.model_names, columns=self.model_names)
 
     # ------------------------------------------------------------------
-    # Ablation & Comparison Methods (User-callable)
+    # Ablation & Comparison Methods
     # ------------------------------------------------------------------
     def compare_sampling_strategies(
         self,
@@ -429,7 +537,8 @@ class SHILAExplainer:
         max_instances: Optional[int] = None,
         top_k_validate: int = 2,
     ) -> pd.DataFrame:
-        """Comparison table between Interventional and Conditional Gaussian sampling."""
+        if self.modality != "tabular":
+            raise ValueError("compare_sampling_strategies is for tabular modality only.")
         orig_strategy = self.sampling_strategy
         rows = []
         for strat in ["interventional", "conditional_gaussian"]:
@@ -451,7 +560,6 @@ class SHILAExplainer:
         x: np.ndarray,
         coalition_list: Sequence[int] = (50, 100, 200, 500),
     ) -> pd.DataFrame:
-        """Compares accuracy and runtime of Exact vs. Monte Carlo on a single instance."""
         orig_method, orig_b = self.method, self.n_coalitions
 
         self.method = "exact"
@@ -495,7 +603,6 @@ class SHILAExplainer:
         max_instances: Optional[int] = None,
         top_k_validate: int = 2,
     ) -> pd.DataFrame:
-        """Analyzes conflict rate and faithfulness across different tau_conf values."""
         orig_tau = self.tau_conf
         rows = []
         for tau in tau_values:
@@ -513,7 +620,71 @@ class SHILAExplainer:
         return pd.DataFrame(rows)
 
     # ------------------------------------------------------------------
-    # Built-in Visualization (Individual Save & Full Font Control)
+    # Visualization: Image Patch Heatmap Overlay
+    # ------------------------------------------------------------------
+    def plot_image_conflict(
+        self,
+        image: np.ndarray,
+        explanation: dict,
+        alpha: float = 0.55,
+        save_path: Optional[str] = None,
+        show_plot: bool = True,
+    ):
+        """
+        Overlays SHILA patch-level heatmaps (Instigator, Mediator, Net)
+        on top of the original image.
+        """
+        if self.modality != "image":
+            raise ValueError("plot_image_conflict is only available for modality='image'.")
+
+        img = np.asarray(image, dtype=float)
+        if img.max() > 1.0:
+            img_disp = img / 255.0
+        else:
+            img_disp = img
+        H, W = img_disp.shape[:2]
+        cmap_img = "gray" if img_disp.ndim == 2 else None
+
+        # Upsample patch grid heatmaps to (H, W)
+        r_rep = max(1, H // self.grid_rows)
+        c_rep = max(1, W // self.grid_cols)
+
+        def _upsample(hmap):
+            up = np.kron(hmap, np.ones((r_rep, c_rep)))
+            return up[:H, :W]
+
+        h_inst = _upsample(explanation["heatmap_instigator"])
+        h_med = _upsample(explanation["heatmap_mediator"])
+        h_net = _upsample(explanation["heatmap_net"])
+
+        fig, axes = plt.subplots(1, 4, figsize=(16, 4))
+        titles = [
+            "Original Image",
+            "Instigator Patches (ψ+)",
+            "Mediator Patches (M)",
+            "Net Conflict Map (ψ_net)",
+        ]
+        maps = [None, h_inst, h_med, h_net]
+        cmaps = [None, "Reds", "Blues", "coolwarm"]
+
+        for ax, title, hmap, cm in zip(axes, titles, maps, cmaps):
+            ax.imshow(img_disp, cmap=cmap_img)
+            if hmap is not None:
+                im = ax.imshow(hmap, cmap=cm, alpha=alpha, extent=(0, W, H, 0))
+                plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+            ax.set_title(title, fontweight="bold")
+            ax.axis("off")
+
+        plt.tight_layout()
+        if save_path:
+            fig.savefig(save_path, dpi=300, bbox_inches="tight")
+        if show_plot:
+            plt.show()
+        else:
+            plt.close(fig)
+
+    # ------------------------------------------------------------------
+    # Visualization: Combined 6-Panel Dashboard (Tabular & Image)
     # ------------------------------------------------------------------
     def _apply_font_settings(
         self,
@@ -549,10 +720,6 @@ class SHILAExplainer:
         text_fontsize: int = 8.5,
         show_plot: bool = True,
     ):
-        """
-        Plots the combined dashboard or saves each figure individually.
-        All font families and sizes are user-controlled.
-        """
         c_idx = results["conflict_indices"]
         if len(c_idx) == 0:
             print("No conflicted instances found; no plot created.")
@@ -561,7 +728,6 @@ class SHILAExplainer:
         if instance_idx is None or instance_idx not in results["local_explanations"]:
             instance_idx = int(c_idx[0])
 
-        # Apply font settings
         self._apply_font_settings(
             font_family=font_family,
             title_fontsize=title_fontsize,
@@ -611,28 +777,38 @@ class SHILAExplainer:
                 ax.grid(axis="x", linestyle="--", alpha=0.4)
 
             elif panel_name == "beeswarm":
-                X_test = results["X_test"]
                 net_matrix = np.array(
                     [results["local_explanations"][int(i)]["psi_net"] for i in c_idx]
                 )
                 order_b = np.argsort(np.mean(np.abs(net_matrix), axis=0))
                 rng = np.random.default_rng(0)
-                sc = None
-                for rank, f_idx in enumerate(order_b):
-                    vals = net_matrix[:, f_idx]
-                    f_vals = X_test[c_idx, f_idx]
-                    f_norm = (f_vals - f_vals.min()) / (np.ptp(f_vals) + 1e-8)
-                    y_jit = rank + rng.uniform(-0.22, 0.22, size=len(vals))
-                    sc = ax.scatter(
-                        vals, y_jit, c=f_norm, cmap="coolwarm",
-                        s=36, alpha=0.85, edgecolors="k", linewidths=0.3,
-                    )
+                if self.modality == "tabular":
+                    X_test = results["X_test"]
+                    sc = None
+                    for rank, f_idx in enumerate(order_b):
+                        vals = net_matrix[:, f_idx]
+                        f_vals = X_test[c_idx, f_idx]
+                        f_norm = (f_vals - f_vals.min()) / (np.ptp(f_vals) + 1e-8)
+                        y_jit = rank + rng.uniform(-0.22, 0.22, size=len(vals))
+                        sc = ax.scatter(
+                            vals, y_jit, c=f_norm, cmap="coolwarm",
+                            s=36, alpha=0.85, edgecolors="k", linewidths=0.3,
+                        )
+                    plt.colorbar(sc, ax=ax, fraction=0.046, pad=0.04, label="Feature Value")
+                else:
+                    # For image patches, color points by sign/value of attribution
+                    for rank, f_idx in enumerate(order_b):
+                        vals = net_matrix[:, f_idx]
+                        y_jit = rank + rng.uniform(-0.22, 0.22, size=len(vals))
+                        ax.scatter(
+                            vals, y_jit, c=vals, cmap="coolwarm",
+                            s=36, alpha=0.85, edgecolors="k", linewidths=0.3,
+                        )
                 ax.axvline(0, color="black", linestyle="--", linewidth=1)
                 ax.set_yticks(range(self.d))
                 ax.set_yticklabels([self.feature_names[i] for i in order_b])
                 ax.set_xlabel("ψ_net (Right ↑ conflict, Left ↓ conflict)")
                 ax.set_title("SHILA Summary (Beeswarm-style)", fontweight="bold")
-                plt.colorbar(sc, ax=ax, fraction=0.046, pad=0.04, label="Feature Value")
 
             elif panel_name == "disagreement_dist":
                 global_d = results.get("global_d", results["global_d_xor"])
@@ -708,7 +884,6 @@ class SHILAExplainer:
             "perturbation_validation",
         ]
 
-        # 1. Save each figure individually if requested
         if save_individual and save_dir:
             for p_name in panels:
                 fig_ind, ax_ind = plt.subplots(figsize=(6.5, 4.8))
@@ -719,7 +894,6 @@ class SHILAExplainer:
                 plt.close(fig_ind)
             print(f"All 6 individual figures saved to '{save_dir}/'")
 
-        # 2. Combined dashboard
         fig, axes = plt.subplots(2, 3, figsize=(18, 10))
         for ax, p_name in zip(axes.ravel(), panels):
             _draw_panel(ax, p_name)
