@@ -34,6 +34,7 @@ class SHILAExplainer:
         tau_conf: float,
         method: Literal["auto", "exact", "monte_carlo"],
         n_classes: int = 2,
+        tau_global: Optional[float] = None,
         exact_threshold_d: Optional[int] = None,
         n_coalitions: Optional[int] = None,
         feature_names: Optional[List[str]] = None,
@@ -46,6 +47,8 @@ class SHILAExplainer:
             raise ValueError("At least 2 classes (C >= 2) are required.")
         if not (0.0 <= tau_conf < 1.0):
             raise ValueError("tau_conf must be in [0, 1).")
+        if tau_global is not None and not (0.0 <= tau_global < 1.0):
+            raise ValueError("tau_global must be in [0, 1) when provided.")
 
         # User-defined parameter validation
         if method not in ("auto", "exact", "monte_carlo"):
@@ -53,7 +56,9 @@ class SHILAExplainer:
         if method == "auto" and exact_threshold_d is None:
             raise ValueError("exact_threshold_d must be provided when method='auto'.")
         if method in ("monte_carlo", "auto") and n_coalitions is None:
-            raise ValueError("n_coalitions must be provided when method is 'monte_carlo' or 'auto'.")
+            raise ValueError(
+                "n_coalitions must be provided when method is 'monte_carlo' or 'auto'."
+            )
 
         self.model_names = list(models.keys())
         self.models = list(models.values())
@@ -71,6 +76,7 @@ class SHILAExplainer:
         self.sampling_strategy = sampling_strategy
         self.n_bg_samples = n_bg_samples
         self.tau_conf = tau_conf
+        self.tau_global = tau_global
         self.method = method
         self.exact_threshold_d = exact_threshold_d
         self.n_coalitions = n_coalitions
@@ -78,7 +84,7 @@ class SHILAExplainer:
         self.random_state = random_state
         self.rng = np.random.default_rng(random_state)
 
-        # Generalized closed-form D_max(K, C) for binary and multiclass
+        # Generalized closed-form D_max(K, C) for binary and multiclass (Eq. 2)
         q = self.K // self.C
         r = self.K - q * self.C
         self.d_max = 1.0 - (q * (self.C * (q - 1) + 2 * r)) / (self.K * (self.K - 1))
@@ -109,12 +115,12 @@ class SHILAExplainer:
         preds = self._predict_hard_labels(X)
         n_pairs = math.comb(self.K, 2)
 
-        # Indicator I[y_i != y_j] (identical to XOR when C = 2)
+        # Indicator I[y_i != y_j] (identical to XOR when C = 2) (Eqs. 1 & 4)
         conflict_matrices = (preds[:, :, None] != preds[:, None, :]).astype(int)
 
         iu = np.triu_indices(self.K, k=1)
         d_raw = conflict_matrices[:, iu[0], iu[1]].sum(axis=1) / n_pairs
-        d_tilde = d_raw / self.d_max
+        d_tilde = np.clip(d_raw / self.d_max, 0.0, 1.0)  # Eq. 3
 
         if return_matrices:
             return d_tilde, conflict_matrices
@@ -122,11 +128,11 @@ class SHILAExplainer:
 
     def detect_conflicts(self, X: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         scores, _ = self.compute_conflict_scores(X)
-        conflict_indices = np.where(scores > self.tau_conf)[0]
+        conflict_indices = np.where(scores > self.tau_conf)[0]  # Eq. 5
         return conflict_indices, scores
 
     # ------------------------------------------------------------------
-    # Background Sampling
+    # Background Sampling (Section 3.3)
     # ------------------------------------------------------------------
     def _sample_hybrids(
         self, x: np.ndarray, coalition_mask: np.ndarray, n_samples: int
@@ -181,7 +187,7 @@ class SHILAExplainer:
         return scores.reshape(len(masks), self.n_bg_samples).mean(axis=1)
 
     # ------------------------------------------------------------------
-    # Stage 2: Dual-Channel Banzhaf Attribution
+    # Stage 2: Dual-Channel Banzhaf Attribution (Sections 3.2 & 3.4)
     # ------------------------------------------------------------------
     def explain_instance(self, x: np.ndarray) -> Dict[str, np.ndarray]:
         x = np.asarray(x, dtype=float).ravel()
@@ -240,7 +246,7 @@ class SHILAExplainer:
         }
 
     # ------------------------------------------------------------------
-    # Global Aggregation & Perturbation Validation
+    # Global Aggregation & Perturbation Validation (Section 3.6)
     # ------------------------------------------------------------------
     def explain_dataset(
         self,
@@ -253,8 +259,11 @@ class SHILAExplainer:
         scores, conflict_matrices = self.compute_conflict_scores(
             X_test, return_matrices=True
         )
-        conflict_idx = np.where(scores > self.tau_conf)[0]
-        global_d = float(np.mean(scores))
+        conflict_idx = np.where(scores > self.tau_conf)[0]  # Eq. 5
+        global_d = float(np.mean(scores))  # Eq. 6 & Eq. 25
+        elevated_global_conflict = (
+            bool(global_d > self.tau_global) if self.tau_global is not None else None
+        )
 
         if max_instances is not None and len(conflict_idx) > max_instances:
             explain_idx = conflict_idx[:max_instances]
@@ -263,7 +272,9 @@ class SHILAExplainer:
 
         if len(explain_idx) == 0:
             return {
-                "global_d_xor": global_d,
+                "global_d": global_d,
+                "global_d_xor": global_d,  # backward compatibility
+                "elevated_global_conflict": elevated_global_conflict,
                 "conflict_indices": conflict_idx,
                 "all_conflict_count": 0,
                 "total_instances": len(X_test),
@@ -297,7 +308,9 @@ class SHILAExplainer:
             r_med_list.append(r_m)
 
         return {
-            "global_d_xor": global_d,
+            "global_d": global_d,
+            "global_d_xor": global_d,  # backward compatibility
+            "elevated_global_conflict": elevated_global_conflict,
             "conflict_indices": explain_idx,
             "all_conflict_count": len(conflict_idx),
             "total_instances": len(X_test),
@@ -329,8 +342,8 @@ class SHILAExplainer:
         mask_med[list(top_k_mediators)] = False
 
         e_inst, e_med = self._batched_value_function(x, [mask_inst, mask_med])
-        r_inst = ((d_orig - e_inst) / d_orig) * 100.0
-        r_med = ((e_med - d_orig) / d_orig) * 100.0
+        r_inst = ((d_orig - e_inst) / d_orig) * 100.0  # Eq. 28
+        r_med = ((e_med - d_orig) / d_orig) * 100.0  # Eq. 29
         return float(r_inst), float(r_med)
 
     # ------------------------------------------------------------------
@@ -344,34 +357,39 @@ class SHILAExplainer:
         m_inst = float(np.mean(results["r_inst_list"])) if results["r_inst_list"] else 0.0
         m_med = float(np.mean(results["r_med_list"])) if results["r_med_list"] else 0.0
         rt = results.get("runtime_sec", 0.0)
+        global_d = results.get("global_d", results["global_d_xor"])
+        elevated = results.get("elevated_global_conflict")
 
-        data = {
-            "Metric": [
-                "Number of Classes (C)",
-                "Max Pairwise Disagreement D_max(K, C)",
-                "Global Disagreement Rate (D̄)",
-                "Total Test Instances",
-                "Conflicted Instances (|C|)",
-                "Conflict Rate (%)",
-                "Mean Instigator Faithfulness (R_inst %)",
-                "Mean Mediator Faithfulness (R_med %)",
-                "Sampling Strategy",
-                "Total Runtime (sec)",
-            ],
-            "Value": [
-                self.C,
-                round(self.d_max, 4),
-                round(results["global_d_xor"], 4),
-                total,
-                all_c,
-                round(c_rate, 2),
-                round(m_inst, 2),
-                round(m_med, 2),
-                self.sampling_strategy,
-                round(rt, 3),
-            ],
-        }
-        return pd.DataFrame(data)
+        metrics = [
+            "Number of Classes (C)",
+            "Max Pairwise Disagreement D_max(K, C)",
+            "Global Disagreement Rate (D̄)",
+            "Total Test Instances",
+            "Conflicted Instances (|C|)",
+            "Conflict Rate (%)",
+            "Mean Instigator Faithfulness (R_inst %)",
+            "Mean Mediator Faithfulness (R_med %)",
+            "Sampling Strategy",
+            "Total Runtime (sec)",
+        ]
+        values = [
+            self.C,
+            round(self.d_max, 4),
+            round(global_d, 4),
+            total,
+            all_c,
+            round(c_rate, 2),
+            round(m_inst, 2),
+            round(m_med, 2),
+            self.sampling_strategy,
+            round(rt, 3),
+        ]
+
+        if elevated is not None:
+            metrics.insert(3, f"Elevated Global Conflict (D̄ > {self.tau_global})")
+            values.insert(3, elevated)
+
+        return pd.DataFrame({"Metric": metrics, "Value": values})
 
     def get_attribution_table(self, results: dict) -> pd.DataFrame:
         """Returns the dual-channel attribution table for each feature."""
@@ -617,6 +635,7 @@ class SHILAExplainer:
                 plt.colorbar(sc, ax=ax, fraction=0.046, pad=0.04, label="Feature Value")
 
             elif panel_name == "disagreement_dist":
+                global_d = results.get("global_d", results["global_d_xor"])
                 ax.hist(
                     results["scores"], bins=np.linspace(0, 1, 11),
                     color="#6c757d", edgecolor="black", alpha=0.8
@@ -624,6 +643,10 @@ class SHILAExplainer:
                 ax.axvline(
                     self.tau_conf, color="#d62728", linestyle="--", linewidth=2,
                     label=f"τ_conf = {self.tau_conf}"
+                )
+                ax.axvline(
+                    global_d, color="#1f77b4", linestyle="-.", linewidth=2,
+                    label=f"D̄ = {global_d:.3f}"
                 )
                 ax.set_xlabel("Normalized Disagreement (D̃)")
                 ax.set_ylabel("Count")
