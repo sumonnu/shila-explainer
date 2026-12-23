@@ -1,9 +1,9 @@
 """
 SHILA Explainer
 ===============
-SHILA (Stage 1: XOR Conflict Detection, Stage 2: Dual-Channel Banzhaf-XOR
-Attribution) — user-controlled, model-agnostic explainer for ANY number of
-black-box binary classifiers.
+SHILA (Stage 1: Probability-Free Conflict Detection, Stage 2: Dual-Channel
+Banzhaf Attribution) — user-controlled, model-agnostic explainer for ANY number
+of black-box binary or multiclass classifiers.
 """
 
 import itertools
@@ -20,9 +20,9 @@ from scipy.stats import spearmanr
 
 class SHILAExplainer:
     """
-    SHILA (Stage 1: XOR Conflict Detection, Stage 2: Dual-Channel Banzhaf-XOR
-    Attribution). User-controlled, model-agnostic explainer for ANY number of
-    black-box binary classifiers.
+    SHILA (Stage 1: Probability-Free Conflict Detection, Stage 2: Dual-Channel
+    Banzhaf Attribution). User-controlled, model-agnostic explainer for ANY
+    number of black-box binary or multiclass classifiers.
     """
 
     def __init__(
@@ -33,6 +33,7 @@ class SHILAExplainer:
         n_bg_samples: int,
         tau_conf: float,
         method: Literal["auto", "exact", "monte_carlo"],
+        n_classes: int = 2,
         exact_threshold_d: Optional[int] = None,
         n_coalitions: Optional[int] = None,
         feature_names: Optional[List[str]] = None,
@@ -41,6 +42,8 @@ class SHILAExplainer:
     ):
         if len(models) < 2:
             raise ValueError("At least 2 models (K >= 2) are required.")
+        if n_classes < 2:
+            raise ValueError("At least 2 classes (C >= 2) are required.")
         if not (0.0 <= tau_conf < 1.0):
             raise ValueError("tau_conf must be in [0, 1).")
 
@@ -55,6 +58,7 @@ class SHILAExplainer:
         self.model_names = list(models.keys())
         self.models = list(models.values())
         self.K = len(self.models)
+        self.C = int(n_classes)
 
         self.bg_data = np.asarray(background_data, dtype=float)
         self.d = self.bg_data.shape[1]
@@ -74,11 +78,12 @@ class SHILAExplainer:
         self.random_state = random_state
         self.rng = np.random.default_rng(random_state)
 
-        # Eq. (2): Maximum possible pairwise XOR disagreement
-        n_pairs = math.comb(self.K, 2)
-        self.d_max = ((self.K // 2) * math.ceil(self.K / 2)) / n_pairs
+        # Generalized closed-form D_max(K, C) for binary and multiclass
+        q = self.K // self.C
+        r = self.K - q * self.C
+        self.d_max = 1.0 - (q * (self.C * (q - 1) + 2 * r)) / (self.K * (self.K - 1))
 
-        # Conditional Gaussian parameters (Eqs. 14-16)
+        # Conditional Gaussian parameters
         self._init_gaussian_params()
 
     def _init_gaussian_params(self):
@@ -90,7 +95,7 @@ class SHILAExplainer:
             self.sigma = self.sigma + self.gaussian_reg * np.eye(self.d)
 
     # ------------------------------------------------------------------
-    # Stage 1: Conflict Detection (Eqs. 1-5)
+    # Stage 1: Conflict Detection (Binary & Multiclass)
     # ------------------------------------------------------------------
     def _predict_hard_labels(self, X: np.ndarray) -> np.ndarray:
         X = np.atleast_2d(X)
@@ -103,14 +108,16 @@ class SHILAExplainer:
     ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
         preds = self._predict_hard_labels(X)
         n_pairs = math.comb(self.K, 2)
-        xor_matrices = np.bitwise_xor(preds[:, :, None], preds[:, None, :])
+
+        # Indicator I[y_i != y_j] (identical to XOR when C = 2)
+        conflict_matrices = (preds[:, :, None] != preds[:, None, :]).astype(int)
 
         iu = np.triu_indices(self.K, k=1)
-        d_xor = xor_matrices[:, iu[0], iu[1]].sum(axis=1) / n_pairs
-        d_tilde = d_xor / self.d_max
+        d_raw = conflict_matrices[:, iu[0], iu[1]].sum(axis=1) / n_pairs
+        d_tilde = d_raw / self.d_max
 
         if return_matrices:
-            return d_tilde, xor_matrices
+            return d_tilde, conflict_matrices
         return d_tilde, None
 
     def detect_conflicts(self, X: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -119,7 +126,7 @@ class SHILAExplainer:
         return conflict_indices, scores
 
     # ------------------------------------------------------------------
-    # Background Sampling (Section 1.3)
+    # Background Sampling
     # ------------------------------------------------------------------
     def _sample_hybrids(
         self, x: np.ndarray, coalition_mask: np.ndarray, n_samples: int
@@ -174,7 +181,7 @@ class SHILAExplainer:
         return scores.reshape(len(masks), self.n_bg_samples).mean(axis=1)
 
     # ------------------------------------------------------------------
-    # Stage 2: Dual-Channel Banzhaf-XOR Attribution
+    # Stage 2: Dual-Channel Banzhaf Attribution
     # ------------------------------------------------------------------
     def explain_instance(self, x: np.ndarray) -> Dict[str, np.ndarray]:
         x = np.asarray(x, dtype=float).ravel()
@@ -233,7 +240,7 @@ class SHILAExplainer:
         }
 
     # ------------------------------------------------------------------
-    # Global Aggregation & Perturbation Validation (Section 1.6)
+    # Global Aggregation & Perturbation Validation
     # ------------------------------------------------------------------
     def explain_dataset(
         self,
@@ -243,11 +250,11 @@ class SHILAExplainer:
     ) -> Dict[str, object]:
         t0 = time.time()
         X_test = np.asarray(X_test, dtype=float)
-        scores, xor_matrices = self.compute_conflict_scores(
+        scores, conflict_matrices = self.compute_conflict_scores(
             X_test, return_matrices=True
         )
         conflict_idx = np.where(scores > self.tau_conf)[0]
-        global_d_xor = float(np.mean(scores))
+        global_d = float(np.mean(scores))
 
         if max_instances is not None and len(conflict_idx) > max_instances:
             explain_idx = conflict_idx[:max_instances]
@@ -256,12 +263,12 @@ class SHILAExplainer:
 
         if len(explain_idx) == 0:
             return {
-                "global_d_xor": global_d_xor,
+                "global_d_xor": global_d,
                 "conflict_indices": conflict_idx,
                 "all_conflict_count": 0,
                 "total_instances": len(X_test),
                 "scores": scores,
-                "xor_matrices": xor_matrices,
+                "xor_matrices": conflict_matrices,
                 "global_psi_plus": np.zeros(self.d),
                 "global_mediator_strength": np.zeros(self.d),
                 "local_explanations": {},
@@ -290,12 +297,12 @@ class SHILAExplainer:
             r_med_list.append(r_m)
 
         return {
-            "global_d_xor": global_d_xor,
+            "global_d_xor": global_d,
             "conflict_indices": explain_idx,
             "all_conflict_count": len(conflict_idx),
             "total_instances": len(X_test),
             "scores": scores,
-            "xor_matrices": xor_matrices,
+            "xor_matrices": conflict_matrices,
             "global_psi_plus": np.mean(psi_plus_all, axis=0),
             "global_mediator_strength": -np.mean(psi_minus_all, axis=0),
             "local_explanations": local_exps,
@@ -340,7 +347,9 @@ class SHILAExplainer:
 
         data = {
             "Metric": [
-                "Global Disagreement Rate (D̄_XOR)",
+                "Number of Classes (C)",
+                "Max Pairwise Disagreement D_max(K, C)",
+                "Global Disagreement Rate (D̄)",
                 "Total Test Instances",
                 "Conflicted Instances (|C|)",
                 "Conflict Rate (%)",
@@ -350,6 +359,8 @@ class SHILAExplainer:
                 "Total Runtime (sec)",
             ],
             "Value": [
+                self.C,
+                round(self.d_max, 4),
                 round(results["global_d_xor"], 4),
                 total,
                 all_c,
@@ -563,7 +574,8 @@ class SHILAExplainer:
                             color="white" if mat[i, j] > 0.55 else "black",
                             fontsize=text_fontsize, fontweight="bold",
                         )
-                plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="XOR Disagreement")
+                label_str = "XOR Disagreement" if self.C == 2 else "Pairwise Disagreement"
+                plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label=label_str)
                 ax.set_title("Average Pairwise Conflict Matrix", fontweight="bold")
 
             elif panel_name == "global_dual_channel":
@@ -613,7 +625,7 @@ class SHILAExplainer:
                     self.tau_conf, color="#d62728", linestyle="--", linewidth=2,
                     label=f"τ_conf = {self.tau_conf}"
                 )
-                ax.set_xlabel("Normalized Disagreement (D̃_XOR)")
+                ax.set_xlabel("Normalized Disagreement (D̃)")
                 ax.set_ylabel("Count")
                 ax.set_title("Ensemble Disagreement Distribution", fontweight="bold")
                 ax.legend()
