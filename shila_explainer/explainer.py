@@ -345,18 +345,18 @@ class SHILAExplainer:
 
     def perturbation_validation(
         self, x: np.ndarray, top_k_instigators: Sequence[int], top_k_mediators: Sequence[int], d_orig: Optional[float] = None
-    ) -> Tuple[float, float]:
+    ) -> float:
         x_arr = np.asarray(x, dtype=float).ravel() if self.modality == "tabular" else self._validate_image_shape(x, label="image")
         if d_orig is None:
             d_orig = float(self.compute_conflict_scores(x_arr, single_instance=True)[0][0])
         if d_orig <= 0.0:
-            return 0.0, 0.0
+            return 0.0
         mask_inst = np.ones(self.d, dtype=bool)
         mask_inst[list(top_k_instigators)] = False
         mask_med = np.ones(self.d, dtype=bool)
         mask_med[list(top_k_mediators)] = False
         d_inst, d_med = self._batched_value_function(x_arr, [mask_inst, mask_med])
-        return float(((d_orig - d_inst) / d_orig) * 100.0), float(((d_med - d_orig) / d_orig) * 100.0)
+        return float(((d_orig - d_inst) / d_orig) * 100.0)
 
     def explain_dataset(self, X_test: np.ndarray, max_instances: Optional[int] = None, top_k_validate: int = 2) -> Dict[str, object]:
         t0 = time.time()
@@ -372,11 +372,11 @@ class SHILAExplainer:
                 "all_conflict_count": int(len(conflict_idx)), "total_instances": int(len(X_arr)),
                 "scores": scores, "conflict_matrices": conflict_matrices,
                 "global_psi_plus": None, "global_psi_minus": None, "global_mediator_strength": None,
-                "local_explanations": {}, "r_inst_list": [], "r_med_list": [],
-                "mean_r_inst": None, "mean_r_med": None, "runtime_sec": float(time.time() - t0),
+                "local_explanations": {}, "r_inst_list": [],
+                "mean_r_inst": None, "runtime_sec": float(time.time() - t0),
             }
 
-        local_exps, psi_plus_all, psi_minus_all, r_inst_list, r_med_list = {}, [], [], [], []
+        local_exps, psi_plus_all, psi_minus_all, r_inst_list = {}, [], [], []
         k_val = min(top_k_validate, self.d)
         for idx in eval_idx:
             idx_int = int(idx)
@@ -384,11 +384,10 @@ class SHILAExplainer:
             local_exps[idx_int] = exp
             psi_plus_all.append(exp["psi_plus"])
             psi_minus_all.append(exp["psi_minus"])
-            r_i, r_m = self.perturbation_validation(
+            r_i = self.perturbation_validation(
                 X_arr[idx_int], np.argsort(exp["psi_plus"])[-k_val:], np.argsort(exp["mediator_strength"])[-k_val:], float(scores[idx_int])
             )
             r_inst_list.append(r_i)
-            r_med_list.append(r_m)
 
         global_psi_plus = np.mean(psi_plus_all, axis=0)
         global_psi_minus = np.mean(psi_minus_all, axis=0)
@@ -398,8 +397,8 @@ class SHILAExplainer:
             "scores": scores, "conflict_matrices": conflict_matrices,
             "global_psi_plus": global_psi_plus, "global_psi_minus": global_psi_minus,
             "global_mediator_strength": -global_psi_minus, "local_explanations": local_exps,
-            "r_inst_list": r_inst_list, "r_med_list": r_med_list,
-            "mean_r_inst": float(np.mean(r_inst_list)), "mean_r_med": float(np.mean(r_med_list)),
+            "r_inst_list": r_inst_list,
+            "mean_r_inst": float(np.mean(r_inst_list)),
             "runtime_sec": float(time.time() - t0),
         }
 
@@ -410,14 +409,13 @@ class SHILAExplainer:
         return pd.DataFrame({
             "Metric": [
                 "Modality", "L", "C", "Sampling", "D_max(L,C)", "D_bar",
-                "N", "|C|", "|C_eval|", "Conflict Rate (%)", "Mean R_inst (%)", "Mean R_med (%)", "Runtime (s)",
+                "N", "|C|", "|C_eval|", "Conflict Rate (%)", "Mean R_inst (%)", "Runtime (s)",
             ],
             "Value": [
                 self.modality, self.L, self.C, self.sampling_strategy, round(self.d_max, 4),
                 round(results["global_d"], 4), total, all_c, len(results["evaluated_indices"]),
                 round((all_c / total * 100.0) if total > 0 else 0.0, 2),
                 round(results["mean_r_inst"], 2) if has_eval else "N/A",
-                round(results["mean_r_med"], 2) if has_eval else "N/A",
                 round(results.get("runtime_sec", 0.0), 3),
             ],
         })
@@ -456,7 +454,6 @@ class SHILAExplainer:
                 rows.append({
                     "Sampling Strategy": strat, "D_bar": round(res["global_d"], 4), "|C_eval|": len(res["evaluated_indices"]),
                     "R_inst (%)": round(res["mean_r_inst"], 2) if res["mean_r_inst"] is not None else "N/A",
-                    "R_med (%)": round(res["mean_r_med"], 2) if res["mean_r_med"] is not None else "N/A",
                     "Runtime (s)": round(res["runtime_sec"], 3),
                 })
         finally:
@@ -663,7 +660,7 @@ class SHILAExplainer:
         ax_attr.set_yticklabels(attr_df["Feature / Patch"])
         ax_attr.invert_yaxis()
         ax_attr.set_xlabel("Attribution Magnitude")
-        ax_attr.set_title(f"Dual-Channel Attribution (R_inst={results['mean_r_inst']:.1f}%, R_med={results['mean_r_med']:.1f}%)", fontweight="bold")
+        ax_attr.set_title(f"Dual-Channel Attribution (R_inst={results['mean_r_inst']:.1f}%)", fontweight="bold")
         ax_attr.legend(loc="lower right")
 
         ax_pair = fig.add_subplot(gs[0, 1])
